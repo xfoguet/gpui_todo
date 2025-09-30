@@ -2,7 +2,7 @@ use gpui::{
     App, Application, Bounds, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseUpEvent, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 
 actions!(todo, [AddTodo, Backspace, ClearInput]);
 
@@ -10,81 +10,136 @@ actions!(todo, [AddTodo, Backspace, ClearInput]);
 struct Todo {
     id: usize,
     text: String,
+    done: bool,
 }
 
 impl Todo {
     fn new(id: usize, text: String) -> Self {
-        Self { id, text }
+        Self {
+            id,
+            text,
+            done: false,
+        }
     }
 }
 
 struct TodoApp {
     todos: Vec<Todo>,
     input_text: String,
-    next_id: usize,
     focus_handle: FocusHandle,
+    input_focused: bool,
+    caret_visible: bool,
+    storage: Storage,
+}
+
+// Storage encapsulates all database access
+struct Storage {
     db: Connection,
 }
 
-impl TodoApp {
-    fn new(cx: &mut Context<Self>) -> Self {
-        // Open (or create) a local SQLite database file
-        let db = Connection::open("todos.db").expect("failed to open todos.db");
-
-        // Ensure the schema exists
+impl Storage {
+    fn new(path: &str) -> Self {
+        let db = Connection::open(path).expect("failed to open database");
         db.execute(
             "CREATE TABLE IF NOT EXISTS todos (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                text TEXT NOT NULL
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 text TEXT NOT NULL,
+                 done BOOLEAN DEFAULT false
             )",
             [],
         )
         .expect("failed to create todos table");
 
-        // Load existing todos (limit statement borrow scope)
-        let (todos, next_id) = {
-            let mut statement = db
-                .prepare("SELECT id, text FROM todos ORDER BY id ASC")
-                .expect("failed to prepare select");
-            let rows = statement
-                .query_map([], |row| {
-                    let id: i64 = row.get(0)?;
-                    let text: String = row.get(1)?;
-                    Ok(Todo::new(id as usize, text))
-                })
-                .expect("failed to iterate rows");
-            let mut todos: Vec<Todo> = Vec::new();
-            for r in rows {
-                todos.push(r.expect("row error"));
-            }
-            let next_id = todos.iter().map(|t| t.id).max().unwrap_or(0).saturating_add(1);
-            (todos, next_id)
-        };
+        Self { db }
+    }
+
+    fn fetch_todos(&self) -> Vec<Todo> {
+        fn map_row_to_todo(row: &rusqlite::Row) -> rusqlite::Result<Todo> {
+            let id: i64 = row.get(0)?;
+            let text: String = row.get(1)?;
+            let done_value: bool = row.get(2)?;
+            let mut todo = Todo::new(id as usize, text);
+            todo.done = done_value;
+            Ok(todo)
+        }
+
+        let mut statement = self
+            .db
+            .prepare("SELECT id, text, done FROM todos ORDER BY done ASC, id ASC")
+            .expect("failed to prepare select");
+
+        statement
+            .query_map([], map_row_to_todo)
+            .expect("failed to iterate rows")
+            .map(|result| result.expect("row error"))
+            .collect()
+    }
+
+    fn insert_todo(&self, text: &str) -> usize {
+        self.db
+            .execute(
+                "INSERT INTO todos (text, done) VALUES (?1, ?2)",
+                params![text, false],
+            )
+            .expect("failed to insert todo");
+        self.db.last_insert_rowid() as usize
+    }
+
+    fn update_todo_done(&self, todo_id: usize, new_done_state: bool) {
+        self.db
+            .execute(
+                "UPDATE todos SET done = ?1 WHERE id = ?2",
+                params![new_done_state, todo_id as i64],
+            )
+            .expect("Failed to update todo in database");
+    }
+
+    fn delete_todo(&self, todo_id: usize) {
+        self.db
+            .execute("DELETE FROM todos WHERE id = ?1", params![todo_id as i64])
+            .expect("Failed to delete todo");
+    }
+}
+
+impl TodoApp {
+    fn new(cx: &mut Context<Self>) -> Self {
+        // Initialize storage (opens DB and ensures schema)
+        let storage = Storage::new("todos.db");
+
+        let mut todos = storage.fetch_todos();
+
+        todos.sort_by_key(|t| (t.done, t.id));
 
         Self {
             todos,
             input_text: String::new(),
-            next_id,
             focus_handle: cx.focus_handle(),
-            db,
+            input_focused: false,
+            caret_visible: false, // Todo: used for caret blinking effect
+            storage,
         }
     }
 
-    fn add_todo(&mut self, _: &AddTodo, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.input_text.trim().is_empty() {
-            let text = self.input_text.trim().to_string();
-            self
-                .db
-                .execute("INSERT INTO todos (text) VALUES (?1)", params![text])
-                .expect("failed to insert todo");
-            let inserted_id = self.db.last_insert_rowid() as usize;
-            let todo = Todo::new(inserted_id, self.input_text.trim().to_string());
-            self.todos.push(todo);
-            self.next_id = self.next_id.max(inserted_id + 1);
-            self.input_text.clear();
-            cx.notify();
-        }
+    fn sort_todos(&mut self) {
+        self.todos.sort_by_key(|t| (t.done, t.id));
     }
+
+    fn add_todo(&mut self, _: &AddTodo, _: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input_text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+
+        let new_todo_id = self.storage.insert_todo(&text);
+        let new_todo = Todo::new(new_todo_id, text);
+        self.todos.push(new_todo);
+
+        self.input_text.clear();
+        self.sort_todos();
+        cx.notify();
+    }
+
+    // removed: insert_todo now handled by Storage
 
     fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         if !self.input_text.is_empty() {
@@ -101,25 +156,33 @@ impl TodoApp {
     fn on_add_click(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.input_text.trim().is_empty() {
             let text = self.input_text.trim().to_string();
-            self
-                .db
-                .execute("INSERT INTO todos (text) VALUES (?1)", params![text])
-                .expect("failed to insert todo");
-            let inserted_id = self.db.last_insert_rowid() as usize;
-            let todo = Todo::new(inserted_id, self.input_text.trim().to_string());
+            let inserted_id = self.storage.insert_todo(&text);
+            let todo = Todo::new(inserted_id, text);
             self.todos.push(todo);
-            self.next_id = self.next_id.max(inserted_id + 1);
             self.input_text.clear();
-            cx.notify();
+            self.finalize_action(cx);
+        }
+    }
+    fn toggle_done(&mut self, todo_id: usize, cx: &mut Context<Self>) {
+        if let Some(pos) = self.todos.iter().position(|t| t.id == todo_id) {
+            let new_done_state = {
+                let todo = &mut self.todos[pos];
+                todo.done = !todo.done;
+                todo.done
+            };
+            self.storage.update_todo_done(todo_id, new_done_state);
+            self.finalize_action(cx);
         }
     }
 
     fn delete_todo(&mut self, todo_id: usize, cx: &mut Context<Self>) {
-        self
-            .db
-            .execute("DELETE FROM todos WHERE id = ?1", params![todo_id as i64])
-            .expect("failed to delete todo");
+        self.storage.delete_todo(todo_id);
         self.todos.retain(|todo| todo.id != todo_id);
+        self.finalize_action(cx);
+    }
+
+    fn finalize_action(&mut self, cx: &mut Context<Self>) {
+        self.sort_todos();
         cx.notify();
     }
 }
@@ -175,11 +238,29 @@ impl Render for TodoApp {
                             .px_4()
                             .py_3()
                             .text_color(rgb(0xe0e0e0))
-                            .child(if self.input_text.is_empty() {
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| {
+                                    this.input_focused = true;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if self.input_text.is_empty() && !self.input_focused {
                                 div().text_color(rgb(0x888888)).child("Type a new todo...")
+                            } else if self.input_focused {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_0()
+                                    .child(self.input_text.clone())
+                                    .child(if self.caret_visible {
+                                        div().text_color(rgb(0xffffff)).child("|")
+                                    } else {
+                                        div().child("")
+                                    })
                             } else {
                                 div().child(self.input_text.clone())
-                            })
+                            }),
                     )
                     .child(
                         div()
@@ -202,6 +283,7 @@ impl Render for TodoApp {
                     .gap_2()
                     .children(self.todos.iter().map(|todo| {
                         let todo_id = todo.id;
+                        let todo_done = todo.done;
 
                         div()
                             .flex()
@@ -214,12 +296,54 @@ impl Render for TodoApp {
                             .rounded_lg()
                             .p_4()
                             .hover(|style| style.bg(rgb(0x333333)))
-                            .child(
+                            .child(if todo_done {
+                                div()
+                                    .flex_1()
+                                    .text_color(rgb(0xaaaaaa))
+                                    .child(format!("{}", todo.text))
+                            } else {
                                 div()
                                     .flex_1()
                                     .text_color(rgb(0xe0e0e0))
-                                    .child(todo.text.clone()),
-                            )
+                                    .child(todo.text.clone())
+                            })
+                            .child(if todo_done {
+                                div()
+                                    .bg(rgb(0x8b9c5a))
+                                    .hover(|style| style.bg(rgb(0x7a8a4f)).cursor_pointer())
+                                    .border_1()
+                                    .border_color(rgb(0x6f7d47))
+                                    .rounded_lg()
+                                    .px_3()
+                                    .py_2()
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .child("↺")
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            this.toggle_done(todo_id, cx);
+                                        }),
+                                    )
+                            } else {
+                                div()
+                                    .bg(rgb(0x4aa36b))
+                                    .hover(|style| style.bg(rgb(0x3a8255)).cursor_pointer())
+                                    .border_1()
+                                    .border_color(rgb(0x3f8d5c))
+                                    .rounded_lg()
+                                    .px_3()
+                                    .py_2()
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .child("✓")
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            this.toggle_done(todo_id, cx);
+                                        }),
+                                    )
+                            })
                             .child(
                                 div()
                                     .bg(rgb(0x7c4a4a))
@@ -231,10 +355,13 @@ impl Render for TodoApp {
                                     .py_2()
                                     .text_color(rgb(0xffffff))
                                     .text_xs()
-                                    .child("Delete")
-                                    .on_mouse_up(MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
-                                        this.delete_todo(todo_id, cx);
-                                    })),
+                                    .child("🗑")
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _e, _w, cx| {
+                                            this.delete_todo(todo_id, cx);
+                                        }),
+                                    ),
                             )
                     }))
                     .when(self.todos.is_empty(), |container| {
